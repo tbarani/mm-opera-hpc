@@ -61,6 +61,12 @@ struct NumericalParameters {
   const char *linear_solver_preconditioner = "HypreBoomerAMG";
   //! \brief default tolerance for the convergence of the linear solver
   mfem_mgis::real linear_solver_tolerance = mfem_mgis::real{1e-12};
+  //! \brief enable Anderson acceleration for the macroscopic fixed-point loop
+  bool use_anderson_acceleration = true;
+  //! \brief history depth (order) of Anderson acceleration
+  int anderson_acceleration_order = 2;
+  //! \brief damping parameter in (0, 1] for Anderson acceleration
+  mfem_mgis::real anderson_acceleration_damping = mfem_mgis::real{1};
 };
 
 /*!
@@ -211,7 +217,12 @@ int main(int argc, char *argv[]) {
   out.precision(14);
   // setting the simulation and running it
   const auto np = mm_opera_hpc::UniaxialMacroscopicStressPeriodicSimulation::
-      NumericalParameters{.macroscopic_elastic_material_properties = mp};
+      NumericalParameters{
+          .macroscopic_elastic_material_properties = mp,
+          .use_anderson_acceleration = p.use_anderson_acceleration,
+          .anderson_acceleration_order =
+              static_cast<std::size_t>(p.anderson_acceleration_order),
+          .anderson_acceleration_damping = p.anderson_acceleration_damping};
   mm_opera_hpc::UniaxialMacroscopicStressPeriodicSimulation s(
       problem, Fzz, np, p.post_processings);
   const auto success = s.run(ctx, out, temporal_sequences);
@@ -260,6 +271,16 @@ static void parseCommandLineArguments(mfem::OptionsParser &args,
                  "choose the verbosity level");
   args.AddOption(&p.duration, "-d", "--duration", "choose the duration");
   args.AddOption(&p.nstep, "-n", "--nstep", "choose the number of steps");
+  args.AddOption(&p.use_anderson_acceleration, "",
+                 "--enable-anderson-acceleration", "",
+                 "--disable-anderson-acceleration",
+                 "use Anderson acceleration for the macroscopic fixed-point "
+                 "algorithm",
+                 false);
+  args.AddOption(&p.anderson_acceleration_order, "", "--anderson-order",
+                 "history depth (order) of Anderson acceleration");
+  args.AddOption(&p.anderson_acceleration_damping, "", "--anderson-damping",
+                 "damping parameter in (0, 1] for Anderson acceleration");
 
   args.Parse();
 
@@ -273,6 +294,19 @@ static void parseCommandLineArguments(mfem::OptionsParser &args,
     if (mfem_mgis::isMPIMainProcessForDefaultCommunicator())
       std::cout << "ERROR: Mesh file missing" << std::endl;
     args.PrintUsage(std::cout);
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  if (p.anderson_acceleration_order < 0) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --anderson-order must be non-negative" << std::endl;
+    }
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  if ((p.anderson_acceleration_damping <= 0) ||
+      (p.anderson_acceleration_damping > 1)) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --anderson-damping must be in (0, 1]" << std::endl;
+    }
     mfem_mgis::abort(EXIT_FAILURE);
   }
   if (mfem_mgis::isMPIMainProcessForDefaultCommunicator())

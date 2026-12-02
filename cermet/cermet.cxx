@@ -73,6 +73,9 @@ struct TestParameters {
   int verbosity_level = 0;  // default value : lower level
   int nsteps = 500;
   double duration = 200.;
+  bool use_anderson_acceleration = true;
+  int anderson_acceleration_order = 2;
+  double anderson_acceleration_damping = 1.;
 };
 
 static void parseCommandLineOptions(mfem::OptionsParser& args,
@@ -111,6 +114,16 @@ static void parseCommandLineOptions(mfem::OptionsParser& args,
   args.AddOption(&p.parallel_mesh, "-pm", "--pmesh", "Serial or parallel mesh");
   args.AddOption(&p.number_of_partitions, "-np", "--nparts",
                  "Number of partitions for partition-only mode");
+  args.AddOption(&p.use_anderson_acceleration, "",
+                 "--enable-anderson-acceleration", "",
+                 "--disable-anderson-acceleration",
+                 "use Anderson acceleration for the macroscopic fixed-point "
+                 "algorithm",
+                 false);
+  args.AddOption(&p.anderson_acceleration_order, "", "--anderson-order",
+                 "history depth (order) of Anderson acceleration");
+  args.AddOption(&p.anderson_acceleration_damping, "", "--anderson-damping",
+                 "damping parameter in (0, 1] for Anderson acceleration");
   args.Parse();
   if (!args.Good()) {
     if (mfem_mgis::isMPIMainProcessForDefaultCommunicator())
@@ -122,6 +135,19 @@ static void parseCommandLineOptions(mfem::OptionsParser& args,
     if (mfem_mgis::isMPIMainProcessForDefaultCommunicator())
       std::cout << "ERROR: Mesh file missing" << std::endl;
     args.PrintUsage(std::cout);
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  if (p.anderson_acceleration_order < 0) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --anderson-order must be non-negative" << std::endl;
+    }
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  if ((p.anderson_acceleration_damping <= 0) ||
+      (p.anderson_acceleration_damping > 1)) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --anderson-damping must be in (0, 1]" << std::endl;
+    }
     mfem_mgis::abort(EXIT_FAILURE);
   }
   if (mfem_mgis::isMPIMainProcessForDefaultCommunicator())
@@ -495,7 +521,12 @@ int main(int argc, char** argv) {
   out.precision(14);
   //
   const auto np = mm_opera_hpc::UniaxialMacroscopicStressPeriodicSimulation::
-      NumericalParameters{.macroscopic_elastic_material_properties = mp};
+      NumericalParameters{
+          .macroscopic_elastic_material_properties = mp,
+          .use_anderson_acceleration = p.use_anderson_acceleration,
+          .anderson_acceleration_order =
+              static_cast<std::size_t>(p.anderson_acceleration_order),
+          .anderson_acceleration_damping = p.anderson_acceleration_damping};
   mm_opera_hpc::UniaxialMacroscopicStressPeriodicSimulation s(problem, Fzz, np,
                                                               post_processing);
   const auto success = s.run(ctx, out, temporal_sequences);

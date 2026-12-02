@@ -65,6 +65,18 @@ namespace mm_opera_hpc {
       const mfem_mgis::real macroscopic_stress_absolute_tolerance =
           mfem_mgis::real{1e4};
       const size_t macroscopic_stress_maximum_number_of_iterations = 20;
+      //! \brief enable Anderson acceleration for the macroscopic fixed-point
+      //! algorithm
+      const bool use_anderson_acceleration = true;
+      //! \brief maximum history depth (number of previous differences) used by
+      //! Anderson acceleration (0 disables acceleration)
+      const std::size_t anderson_acceleration_order = 2;
+      //! \brief damping (mixing) parameter in (0, 1] for Anderson acceleration
+      const mfem_mgis::real anderson_acceleration_damping = mfem_mgis::real{1};
+      //! \brief orthogonalization sine threshold used to drop nearly collinear
+      //! residual differences in Anderson acceleration
+      const mfem_mgis::real anderson_acceleration_drop_tolerance =
+          mfem_mgis::real{1e-6};
     };
     //! \brief an internal auxiliary data structure
     struct MM_OPERA_HPC_EXPORT MacroscopicUnknowns {

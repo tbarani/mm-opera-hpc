@@ -9,6 +9,7 @@
 #include "MFEMMGIS/Profiler.hxx"
 #include "MFEMMGIS/NonLinearEvolutionProblemImplementation.hxx"
 #include "MFEMMGIS/PeriodicNonLinearEvolutionProblem.hxx"
+#include "MM_OPERA_HPC/AndersonAcceleration.hxx"
 #include "MM_OPERA_HPC/Utilities.hxx"
 #include "MM_OPERA_HPC/UniaxialMacroscopicStressPeriodicSimulation.hxx"
 
@@ -72,7 +73,7 @@ namespace mm_opera_hpc {
     Message("Solving time step from ", bts, " to ", ets);
     // --- fixed-point param
     const double tolFP = np.macroscopic_stress_absolute_tolerance;
-    const int maxitFP = np.macroscopic_stress_maximum_number_of_iterations;
+    const auto maxitFP = np.macroscopic_stress_maximum_number_of_iterations;
     // Traction
     const auto dt = ets - bts;
 
@@ -90,20 +91,35 @@ namespace mm_opera_hpc {
       F[1] += dF[1] * (dt / pdt);
     }
     F[2] = imposed_axial_deformation_gradient_value(ets);
+    const auto &mp = np.macroscopic_elastic_material_properties;
+    const auto computeFixedPointUpdate =
+        [&mp](const std::array<mfem_mgis::real, 2u> &x,
+              const std::array<mfem_mgis::real, 3u> &stress) noexcept {
+          return std::array<mfem_mgis::real, 2u>{
+              x[0] + ((mp.nueff * mp.nueff - 1) * stress[0]) / mp.Eeff +
+                  (mp.nueff * (mp.nueff + 1) * stress[1]) / mp.Eeff,
+              x[1] + ((mp.nueff * mp.nueff - 1) * stress[1]) / mp.Eeff +
+                  (mp.nueff * (mp.nueff + 1) * stress[0]) / mp.Eeff};
+        };
+    // initial elastic correction using the residual stress from the previous
+    // time step (default is 0 on the first time step)
+    {
+      const auto F_init = computeFixedPointUpdate({F[0], F[1]}, S);
+      F[0] = F_init[0];
+      F[1] = F_init[1];
+    }
+    const bool use_anderson =
+        np.use_anderson_acceleration && (np.anderson_acceleration_order > 0);
+    auto anderson = AndersonAcceleration<2u>(
+        use_anderson ? np.anderson_acceleration_order : std::size_t{0},
+        use_anderson ? np.anderson_acceleration_damping : mfem_mgis::real{1},
+        np.anderson_acceleration_drop_tolerance);
     // --- fixed point iteration number
-    int itFP = 0;
+    std::size_t itFP = 0;
     // --- fixed point loop --- //
     bool converged = false;
     auto initial_residual = mfem_mgis::real{};
-    while ((!converged) && (itFP <= maxitFP)) {
-      const auto &mp = np.macroscopic_elastic_material_properties;
-      // -- compute correction -- //
-      // -- note that S[0] and S[1] are updated at the end of this loop section,
-      // default is 0 -- //
-      F[0] += ((mp.nueff * mp.nueff - 1) * S[0]) / mp.Eeff +
-              (mp.nueff * (mp.nueff + 1) * S[1]) / mp.Eeff;
-      F[1] += ((mp.nueff * mp.nueff - 1) * S[1]) / mp.Eeff +
-              (mp.nueff * (mp.nueff + 1) * S[0]) / mp.Eeff;
+    while ((!converged) && (itFP < maxitFP)) {
       // -- note that MacroscopicGradientsEvolution takes into account of new
       // F[0] and F[1] -- //
       if (itFP == 0) {
@@ -152,14 +168,32 @@ namespace mm_opera_hpc {
       Message("Fixed Point iteration", itFP, ": |res| =", r);
       converged = std::abs(r) < tolFP;
       itFP++;
+      if ((!converged) && (itFP < maxitFP)) {
+        const auto x = std::array<mfem_mgis::real, 2u>{F[0], F[1]};
+        const auto g = computeFixedPointUpdate(x, S);
+        if (use_anderson) {
+          const auto x_next = anderson.computeNextIterate(x, g);
+          if ((x_next[0] > mfem_mgis::real{0}) &&
+              (x_next[1] > mfem_mgis::real{0})) {
+            F[0] = x_next[0];
+            F[1] = x_next[1];
+          } else {
+            Message(
+                "warning: Anderson acceleration produced a non-physical "
+                "deformation gradient; falling back to fixed-point update "
+                "and resetting history");
+            anderson.reset();
+            F[0] = g[0];
+            F[1] = g[1];
+          }
+        } else {
+          F[0] = g[0];
+          F[1] = g[1];
+        }
+      }
     }
     //
-    out << ets << " "                                 //
-        << F[0] << " " << F[1] << " " << F[2] << " "  //
-        << S[0] << " " << S[1] << " " << S[2] << std::endl;
-    Message("Solution at time", ets, ":", F[2], S[0], S[1], S[2]);
-    //
-    if (itFP >= maxitFP) {
+    if (!converged) {
       Message(
           "error: maximum number of iterations for the "
           "fixed-point algorithm reached");
@@ -168,6 +202,11 @@ namespace mm_opera_hpc {
       problem.revert(ctx) | or_die;
       return false;
     }
+    //
+    out << ets << " "                                 //
+        << F[0] << " " << F[1] << " " << F[2] << " "  //
+        << S[0] << " " << S[1] << " " << S[2] << std::endl;
+    Message("Solution at time", ets, ":", F[2], S[0], S[1], S[2]);
     //
     if (post_processing) {
       // add postprocessing
