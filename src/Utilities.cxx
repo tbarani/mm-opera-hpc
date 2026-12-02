@@ -5,6 +5,7 @@
  * \date   21/09/2025
  */
 
+#include <cassert>
 #include <sys/resource.h>
 #include "MFEMMGIS/Profiler.hxx"
 #include "MFEMMGIS/NonLinearEvolutionProblemImplementation.hxx"
@@ -63,5 +64,37 @@ namespace mm_opera_hpc {
     double m = double(mem) * 1e-6;  // conversion kb to Gb
     mfem_mgis::Profiler::Utils::Message(msg, " memory footprint: ", m, " GB");
   }
+
+  std::array<mfem_mgis::real, 3u> computeMacroscopicCauchyStress(
+      mfem_mgis::attributes::MayAbort,
+      mfem_mgis::Context &ctx,
+      mfem_mgis::PeriodicNonLinearEvolutionProblem &problem,
+      const std::array<mfem_mgis::real, 3u> &F) {
+    auto or_die = ctx.getFatalFailureHandler();
+    // integrals of the diagonal components of the First Piola-Kirchhoff stress
+    auto pk1_integral = std::array<mfem_mgis::real, 3u>{};
+    auto volume = mfem_mgis::real{};
+    // get pk1 integral and volume on all materials
+    const auto [pk1_integrals, volumes] =
+        mfem_mgis::computeMeanThermodynamicForcesValues<true>(
+            ctx, problem.template getImplementation<true>()) |
+        or_die;
+    for (const auto &m : problem.getAssignedMaterialsIdentifiers()) {
+      volume += volumes[m];
+      pk1_integral[0] += pk1_integrals[m][0];
+      pk1_integral[1] += pk1_integrals[m][1];
+      pk1_integral[2] += pk1_integrals[m][2];
+    }
+    assert(volume > 0.0);
+    MPI_Allreduce(MPI_IN_PLACE, &volume, 1, MPI_DOUBLE, MPI_SUM,
+                  MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, pk1_integral.data(), 3, MPI_DOUBLE, MPI_SUM,
+                  MPI_COMM_WORLD);
+    const auto pk1 = std::array<mfem_mgis::real, 3u>{pk1_integral[0] / volume,
+                                                     pk1_integral[1] / volume,
+                                                     pk1_integral[2] / volume};
+    const auto det = F[0] * F[1] * F[2];
+    return {pk1[0] * F[0] / det, pk1[1] * F[1] / det, pk1[2] * F[2] / det};
+  }  // end of computeMacroscopicCauchyStress
 
 }  // end of namespace mm_opera_hpc

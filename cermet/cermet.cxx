@@ -1,7 +1,10 @@
-#include <fstream>
 #include <cstdlib>
-#include <optional>
+#include <fstream>
 #include <functional>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+#include <string_view>
 
 #include "mfem/fem/datacollection.hpp"
 #include "mfem/mesh/mesh.hpp"
@@ -16,7 +19,9 @@
 #include "MFEMMGIS/L2Projection.hxx"
 #include "MM_OPERA_HPC/Utilities.hxx"
 #include "MM_OPERA_HPC/GrainOrientations.hxx"
+#include "MM_OPERA_HPC/LoadingHistory.hxx"
 #include "MM_OPERA_HPC/UniaxialMacroscopicStressPeriodicSimulation.hxx"
+#include "MM_OPERA_HPC/ImposedMacroscopicStrainPeriodicSimulation.hxx"
 
 /*
 Problem:
@@ -73,6 +78,12 @@ struct TestParameters {
   int verbosity_level = 0;  // default value : lower level
   int nsteps = 500;
   double duration = 200.;
+  double strain_rate = 5e-4;
+  const char* strain_rate_file = "";
+  const char* strain_rate_interpolation = "linear";
+  const char* strain_measure = "engineering";
+  const char* macroscopic_strain_file = "";
+  bool use_loading_file_times = false;
   bool use_anderson_acceleration = true;
   int anderson_acceleration_order = 2;
   double anderson_acceleration_damping = 1.;
@@ -103,6 +114,25 @@ static void parseCommandLineOptions(mfem::OptionsParser& args,
                  "choose the verbosity level");
   args.AddOption(&p.duration, "-d", "--duration", "choose the duration");
   args.AddOption(&p.nsteps, "-n", "--nstep", "choose the number of steps");
+  args.AddOption(&p.strain_rate, "", "--strain-rate",
+                 "constant axial strain rate when no loading file is set");
+  args.AddOption(&p.strain_rate_file, "", "--strain-rate-file",
+                 "file containing time-varying axial strain rate (t rate)");
+  args.AddOption(&p.strain_rate_interpolation, "",
+                 "--strain-rate-interpolation",
+                 "interpolation between strain-rate knots (linear or constant)");
+  args.AddOption(&p.strain_measure, "", "--strain-measure",
+                 "strain measure for --strain-rate-file or "
+                 "--macroscopic-strain-file (engineering or logarithmic)");
+  args.AddOption(&p.macroscopic_strain_file, "", "--macroscopic-strain-file",
+                 "file containing time-varying diagonal macroscopic strain "
+                 "(t exx eyy ezz)");
+  args.AddOption(&p.use_loading_file_times, "",
+                 "--enable-loading-file-times", "",
+                 "--disable-loading-file-times",
+                 "use timestamps from loading file directly instead of "
+                 "--duration/--nstep",
+                 false);
   args.AddOption(&p.vector_file, "-f", "--file", "Vector file to use");
   args.AddOption(&p.libraryGrain, "-l", "--library", "Material library.");
   args.AddOption(&p.behaviourGrain, "-b", "--behaviour",
@@ -147,6 +177,54 @@ static void parseCommandLineOptions(mfem::OptionsParser& args,
       (p.anderson_acceleration_damping > 1)) {
     if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
       std::cout << "ERROR: --anderson-damping must be in (0, 1]" << std::endl;
+    }
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  const bool has_strain_rate_file =
+      (p.strain_rate_file != nullptr) && (p.strain_rate_file[0] != '\0');
+  const bool has_strain_file = (p.macroscopic_strain_file != nullptr) &&
+                               (p.macroscopic_strain_file[0] != '\0');
+  if (has_strain_rate_file && has_strain_file) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --strain-rate-file and "
+                   "--macroscopic-strain-file cannot be used together"
+                << std::endl;
+    }
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  const std::string_view interp_view(
+      p.strain_rate_interpolation != nullptr ? p.strain_rate_interpolation : "");
+  if ((interp_view != "linear") && (interp_view != "constant")) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --strain-rate-interpolation must be 'linear' or "
+                   "'constant'"
+                << std::endl;
+    }
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  const std::string_view measure_view(
+      p.strain_measure != nullptr ? p.strain_measure : "");
+  if ((measure_view != "engineering") && (measure_view != "logarithmic")) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --strain-measure must be 'engineering' or "
+                   "'logarithmic'"
+                << std::endl;
+    }
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  if (p.use_loading_file_times && (!has_strain_rate_file) &&
+      (!has_strain_file)) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --enable-loading-file-times requires "
+                   "--strain-rate-file or --macroscopic-strain-file"
+                << std::endl;
+    }
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  if ((!p.use_loading_file_times) && ((p.duration <= 0) || (p.nsteps <= 0))) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --duration and --nstep must be strictly positive"
+                << std::endl;
     }
     mfem_mgis::abort(EXIT_FAILURE);
   }
@@ -476,11 +554,6 @@ int main(int argc, char** argv) {
   // problem.setLinearSolver("MUMPSSolver", {});
 
   //
-  const auto Fzz = [](const mfem_mgis::real ets) {
-    constexpr auto def = mfem_mgis::real{5e-4};
-    return 1 + def * ets;
-  };
-  //
   mm_opera_hpc::MacroscopicElasticMaterialProperties mp;
   setup_material_properties(mfem_mgis::may_abort, ctx, problem, p, mp);
 
@@ -502,34 +575,92 @@ int main(int argc, char** argv) {
                                paraview_exporter);
   }
   //
-  const auto te = p.duration;
-  const auto nsteps = p.nsteps;
-  const auto temporal_sequences = [&te, &nsteps] {
+  const auto build_uniform_times = [&p] {
     auto times = std::vector<mfem_mgis::real>{};
-    const double dt = te / nsteps;
-    times.reserve(nsteps + 1);
-    for (std::size_t i = 0; i != nsteps + 1; ++i) {
+    const double dt = p.duration / p.nsteps;
+    times.reserve(static_cast<std::size_t>(p.nsteps) + 1u);
+    for (int i = 0; i != p.nsteps + 1; ++i) {
       times.push_back(i * dt);
     }
     return times;
-  }();
+  };
   //
-  std::ofstream out(p.output_file);
-  if (!out) {
-    std::cerr << "can't open output file '" << p.output_file << "'\n";
+  std::ofstream out;
+  if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+    out.open(p.output_file);
+    if (!out) {
+      std::cerr << "can't open output file '" << p.output_file << "'\n";
+      mfem_mgis::abort(EXIT_FAILURE);
+    }
+    out.precision(14);
   }
-  out.precision(14);
   //
-  const auto np = mm_opera_hpc::UniaxialMacroscopicStressPeriodicSimulation::
-      NumericalParameters{
-          .macroscopic_elastic_material_properties = mp,
-          .use_anderson_acceleration = p.use_anderson_acceleration,
-          .anderson_acceleration_order =
-              static_cast<std::size_t>(p.anderson_acceleration_order),
-          .anderson_acceleration_damping = p.anderson_acceleration_damping};
-  mm_opera_hpc::UniaxialMacroscopicStressPeriodicSimulation s(problem, Fzz, np,
-                                                              post_processing);
-  const auto success = s.run(ctx, out, temporal_sequences);
+  const bool has_strain_rate_file =
+      (p.strain_rate_file != nullptr) && (p.strain_rate_file[0] != '\0');
+  const bool has_strain_file = (p.macroscopic_strain_file != nullptr) &&
+                               (p.macroscopic_strain_file[0] != '\0');
+  const auto measure = (std::string_view(p.strain_measure) == "logarithmic")
+                           ? mm_opera_hpc::StrainMeasure::LOGARITHMIC
+                           : mm_opera_hpc::StrainMeasure::ENGINEERING;
+
+  bool success = false;
+  if (has_strain_file) {
+    const auto strain_history =
+        mm_opera_hpc::DiagonalStrainHistory::read(ctx,
+                                                  p.macroscopic_strain_file) |
+        or_die;
+    const auto F =
+        strain_history.buildDiagonalDeformationGradientEvolution(ctx, measure) |
+        or_die;
+    const auto temporal_sequences =
+        (p.use_loading_file_times
+             ? mm_opera_hpc::buildTemporalSequencesFromKnots(
+                   ctx, strain_history.times)
+             : mm_opera_hpc::mergeTemporalSequences(ctx, build_uniform_times(),
+                                                    strain_history.times)) |
+        or_die;
+    const auto np = mm_opera_hpc::ImposedMacroscopicStrainPeriodicSimulation::
+        NumericalParameters{};
+    mm_opera_hpc::ImposedMacroscopicStrainPeriodicSimulation s(problem, F, np);
+    success = s.run(ctx, out, temporal_sequences);
+  } else {
+    std::function<mfem_mgis::real(mfem_mgis::real)> Fzz;
+    std::vector<mfem_mgis::real> temporal_sequences;
+    if (has_strain_rate_file) {
+      const auto rate_history =
+          mm_opera_hpc::ScalarTimeHistory::read(ctx, p.strain_rate_file) |
+          or_die;
+      const auto interp =
+          (std::string_view(p.strain_rate_interpolation) == "constant")
+              ? mm_opera_hpc::StrainRateInterpolation::CONSTANT
+              : mm_opera_hpc::StrainRateInterpolation::LINEAR;
+      Fzz = rate_history.buildAxialDeformationGradientFromStrainRate(
+                ctx, interp, measure) |
+            or_die;
+      temporal_sequences =
+          (p.use_loading_file_times
+               ? mm_opera_hpc::buildTemporalSequencesFromKnots(
+                     ctx, rate_history.times)
+               : mm_opera_hpc::mergeTemporalSequences(
+                     ctx, build_uniform_times(), rate_history.times)) |
+          or_die;
+    } else {
+      Fzz = [&p](const mfem_mgis::real ets) {
+        return 1 + p.strain_rate * ets;
+      };
+      temporal_sequences = build_uniform_times();
+    }
+    const auto np = mm_opera_hpc::UniaxialMacroscopicStressPeriodicSimulation::
+        NumericalParameters{
+            .macroscopic_elastic_material_properties = mp,
+            .use_anderson_acceleration = p.use_anderson_acceleration,
+            .anderson_acceleration_order =
+                static_cast<std::size_t>(p.anderson_acceleration_order),
+            .anderson_acceleration_damping = p.anderson_acceleration_damping};
+    mm_opera_hpc::UniaxialMacroscopicStressPeriodicSimulation s(
+        problem, Fzz, np, post_processing);
+    success = s.run(ctx, out, temporal_sequences);
+  }
 
   if (paraview_exporter != nullptr) {
     delete paraview_exporter;

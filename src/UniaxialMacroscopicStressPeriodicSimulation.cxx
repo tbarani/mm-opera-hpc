@@ -15,46 +15,6 @@
 
 namespace mm_opera_hpc {
 
-  [[nodiscard]] static const std::array<mfem_mgis::real, 3u>
-  computeMacroscopicCauchyStress(
-      mfem_mgis::attributes::MayAbort,
-      mfem_mgis::Context &ctx,
-      mfem_mgis::PeriodicNonLinearEvolutionProblem &problem,
-      const std::array<mfem_mgis::real, 3u> &F) {
-    auto or_die = ctx.getFatalFailureHandler();
-    // integrals of the diagonal components of the First Piola-Kirchhoff stress
-    auto pk1_integral = std::array<mfem_mgis::real, 3u>{};
-    auto volume = mfem_mgis::real{};
-    // get pk1 integral and volume on all materials //
-    const auto [pk1_integrals, volumes] =
-        mfem_mgis::computeMeanThermodynamicForcesValues<true>(
-            ctx, problem.template getImplementation<true>()) |
-        or_die;
-    // sum volume of all materials
-    // sum pk1 integrals
-    for (const auto &m : problem.getAssignedMaterialsIdentifiers()) {
-      volume += volumes[m];
-      pk1_integral[0] += pk1_integrals[m][0];
-      pk1_integral[1] += pk1_integrals[m][1];
-      pk1_integral[2] += pk1_integrals[m][2];
-    }
-    assert(volume > 0.0);
-    // -- sum volumes of all processes
-    MPI_Allreduce(MPI_IN_PLACE, &volume, 1, MPI_DOUBLE, MPI_SUM,
-                  MPI_COMM_WORLD);
-    // -- sum integrals from all processes
-    MPI_Allreduce(MPI_IN_PLACE, pk1_integral.data(), 3, MPI_DOUBLE, MPI_SUM,
-                  MPI_COMM_WORLD);
-    // macroscopic values of the First Piola-Kirchhoff stress
-    const auto pk1 = std::array<mfem_mgis::real, 3u>{pk1_integral[0] / volume,
-                                                     pk1_integral[1] / volume,
-                                                     pk1_integral[2] / volume};
-    // macroscopic change of volume
-    const auto det = F[0] * F[1] * F[2];
-    // computation of the diagonal components of the Cauchy stress
-    return {pk1[0] * F[0] / det, pk1[1] * F[1] / det, pk1[2] * F[2] / det};
-  }  // end of computeMacroscopicCauchyStress
-
   [[nodiscard]] static bool simulateOverATimeStep(
       mgis::Context &ctx,
       std::ostream &out,
@@ -83,15 +43,30 @@ namespace mm_opera_hpc {
     auto S0 = S;
     auto F0 = F;
 
-    if (macroscopic_unknowns.previous_time_increment.has_value()) {
-      auto &dF = macroscopic_unknowns.dF;
-      const auto pdt = *(macroscopic_unknowns.previous_time_increment);
-      // -- update F from input data, here def = 5e-4. -- //
-      F[0] += dF[0] * (dt / pdt);
-      F[1] += dF[1] * (dt / pdt);
-    }
-    F[2] = imposed_axial_deformation_gradient_value(ets);
     const auto &mp = np.macroscopic_elastic_material_properties;
+    F[2] = imposed_axial_deformation_gradient_value(ets);
+    const auto dFz = F[2] - F0[2];
+    if (macroscopic_unknowns.previous_time_increment.has_value()) {
+      const auto &dF = macroscopic_unknowns.dF;
+      const auto pdt = *(macroscopic_unknowns.previous_time_increment);
+      constexpr auto eps_dFz = mfem_mgis::real{1e-14};
+      if (std::abs(dF[2]) > eps_dFz) {
+        const auto ratio = dFz / dF[2];
+        if (std::abs(ratio) <= mfem_mgis::real{10}) {
+          F[0] += dF[0] * ratio;
+          F[1] += dF[1] * ratio;
+        } else {
+          F[0] -= mp.nueff * dFz;
+          F[1] -= mp.nueff * dFz;
+        }
+      } else if (std::abs(dFz) <= eps_dFz) {
+        F[0] += dF[0] * (dt / pdt);
+        F[1] += dF[1] * (dt / pdt);
+      } else {
+        F[0] -= mp.nueff * dFz;
+        F[1] -= mp.nueff * dFz;
+      }
+    }
     const auto computeFixedPointUpdate =
         [&mp](const std::array<mfem_mgis::real, 2u> &x,
               const std::array<mfem_mgis::real, 3u> &stress) noexcept {
@@ -203,9 +178,11 @@ namespace mm_opera_hpc {
       return false;
     }
     //
-    out << ets << " "                                 //
-        << F[0] << " " << F[1] << " " << F[2] << " "  //
-        << S[0] << " " << S[1] << " " << S[2] << std::endl;
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      out << ets << " "                                 //
+          << F[0] << " " << F[1] << " " << F[2] << " "  //
+          << S[0] << " " << S[1] << " " << S[2] << std::endl;
+    }
     Message("Solution at time", ets, ":", F[2], S[0], S[1], S[2]);
     //
     if (post_processing) {
