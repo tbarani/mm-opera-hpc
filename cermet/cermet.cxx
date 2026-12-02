@@ -4,6 +4,8 @@
 #include <functional>
 
 #include "mfem/fem/datacollection.hpp"
+#include "mfem/mesh/mesh.hpp"
+#include "mfem/general/socketstream.hpp"
 #include "MFEMMGIS/Material.hxx"
 #include "MFEMMGIS/NonLinearEvolutionProblemImplementation.hxx"
 #include "MFEMMGIS/ParaviewExportIntegrationPointResultsAtNodes.hxx"
@@ -49,16 +51,18 @@ Definition:
 */
 
 struct TestParameters {
-  const char *output_file = "cermet.res";
-  const char *mesh_file = "mesh/5grains.msh";
+  const char* output_file = "cermet.res";
+  const char* mesh_file = "mesh/5grains.msh";
   //  const char *behaviourGrain = "MonoCristal_UO2";
-  const char *behaviourGrain = "Mono_UO2_Cosh_Jaco3";
-  const char *behaviourMetal = "NortonCr";
-  const char *libraryGrain = "src/libBehaviour.so";
-  const char *libraryMetal = "src/libBehaviour.so";
-  const char *vector_file = "vectors_5grains.txt";
+  const char* behaviourGrain = "Mono_UO2_Cosh_Jaco3";
+  const char* behaviourMetal = "NortonCr";
+  const char* libraryGrain = "src/libBehaviour.so";
+  const char* libraryMetal = "src/libBehaviour.so";
+  const char* vector_file = "vectors_5grains.txt";
   int order = 1;
   int refinement = 0;
+  int parallel_mesh = 0;
+  int number_of_partitions = 0;
   int post_processing = 1;  // default value : activated
   //! \brief boolean stating if the von Mises stress of the Cauchy stress is
   //! exported to VTK
@@ -71,8 +75,8 @@ struct TestParameters {
   double duration = 200.;
 };
 
-static void parseCommandLineOptions(mfem::OptionsParser &args,
-                                    TestParameters &p) {
+static void parseCommandLineOptions(mfem::OptionsParser& args,
+                                    TestParameters& p) {
   args.AddOption(&p.output_file, "", "--macroscopic-stress-output-file",
                  "main output file containing the evolution of the diagonal "
                  "components of the deformation gradient and the  diagonal "
@@ -97,6 +101,16 @@ static void parseCommandLineOptions(mfem::OptionsParser &args,
   args.AddOption(&p.duration, "-d", "--duration", "choose the duration");
   args.AddOption(&p.nsteps, "-n", "--nstep", "choose the number of steps");
   args.AddOption(&p.vector_file, "-f", "--file", "Vector file to use");
+  args.AddOption(&p.libraryGrain, "-l", "--library", "Material library.");
+  args.AddOption(&p.behaviourGrain, "-b", "--behaviour",
+                 "Mechanical behaviour.");
+  args.AddOption(&p.libraryMetal, "-lb", "--library-boundary",
+                 "Chrome layer library.");
+  args.AddOption(&p.behaviourMetal, "-bb", "--behaviour-boundary",
+                 "Chrome layer Mechanical behaviour.");
+  args.AddOption(&p.parallel_mesh, "-pm", "--pmesh", "Serial or parallel mesh");
+  args.AddOption(&p.number_of_partitions, "-np", "--nparts",
+                 "Number of partitions for partition-only mode");
   args.Parse();
   if (!args.Good()) {
     if (mfem_mgis::isMPIMainProcessForDefaultCommunicator())
@@ -116,10 +130,10 @@ static void parseCommandLineOptions(mfem::OptionsParser &args,
 
 static void setup_material_properties(
     mfem_mgis::attributes::MayAbort,
-    mfem_mgis::Context &ctx,
-    mfem_mgis::PeriodicNonLinearEvolutionProblem &problem,
-    TestParameters &p,
-    mm_opera_hpc::MacroscopicElasticMaterialProperties &mp) {
+    mfem_mgis::Context& ctx,
+    mfem_mgis::PeriodicNonLinearEvolutionProblem& problem,
+    TestParameters& p,
+    mm_opera_hpc::MacroscopicElasticMaterialProperties& mp) {
   auto or_die = ctx.getFatalFailureHandler();
   // cubic symmetry elasticity
   const double young1 = 222.e9;
@@ -135,13 +149,13 @@ static void setup_material_properties(
   mp.update(young1, poisson12, shear12);  // used by the fixed-point algorithm
 
   // ceramic
-  auto set_temperature = [&ctx, &or_die](auto &m) {
+  auto set_temperature = [&ctx, &or_die](auto& m) {
     setExternalStateVariable(ctx, m.s0, "Temperature", 1600) | or_die;
     setExternalStateVariable(ctx, m.s1, "Temperature", 1600) | or_die;
   };
 
   auto set_properties_mono =
-      [&ctx, &or_die](auto &m, const double yo1, const double yo2,
+      [&ctx, &or_die](auto& m, const double yo1, const double yo2,
                       const double yo3, const double po12, const double po23,
                       const double po13, const double sm12, const double sm23,
                       const double sm13) {
@@ -181,7 +195,7 @@ static void setup_material_properties(
     problem.addBehaviourIntegrator(ctx, "Mechanics", 1, p.libraryMetal,
                                    p.behaviourMetal) |
         or_die;
-    auto &metal = problem.getMaterial(ctx, 1, 0) | or_die;
+    auto& metal = problem.getMaterial(ctx, 1, 0) | or_die;
     set_temperature(metal);
   }
 
@@ -189,7 +203,7 @@ static void setup_material_properties(
     problem.addBehaviourIntegrator(ctx, "Mechanics", grainID, p.libraryGrain,
                                    p.behaviourGrain) |
         or_die;
-    auto &grain = problem.getMaterial(ctx, grainID, 0) | or_die;
+    auto& grain = problem.getMaterial(ctx, grainID, 0) | or_die;
     set_properties_mono(grain, young1, young2, young3, poisson12, poisson23,
                         poisson13, shear12, shear23, shear13);
     set_temperature(grain);
@@ -205,10 +219,10 @@ static void setup_material_properties(
 
 static void addOptionalPostProcessings(
     mfem_mgis::attributes::MayAbort,
-    mfem_mgis::Context &ctx,
-    mfem_mgis::PeriodicNonLinearEvolutionProblem &p,
-    const TestParameters &params,
-    mfem::ParaViewDataCollection *&exporter) {
+    mfem_mgis::Context& ctx,
+    mfem_mgis::PeriodicNonLinearEvolutionProblem& p,
+    const TestParameters& params,
+    mfem::ParaViewDataCollection*& exporter) {
   auto or_die = ctx.getFatalFailureHandler();
   // setup paraview
   exporter = new mfem::ParaViewDataCollection("CermetParaviewOutput");
@@ -238,15 +252,15 @@ static void addOptionalPostProcessings(
       auto ets = mfem_mgis::Material::END_OF_TIME_STEP;
       // For each material: the metallic interface and the grains
       for (int i = 1; i <= nMat; i++) {
-        auto &m = p.getMaterial(ctx, i, 0) | or_die;
+        auto& m = p.getMaterial(ctx, i, 0) | or_die;
         if (params.export_first_eigen_stress) {
-          auto &fes_pqf =
+          auto& fes_pqf =
               fes_pqfs.emplace_back(m.getPartialQuadratureSpace(), 1);
           mfem_mgis::computeFirstEigenStress(ctx, fes_pqf, m, ets);
           fesView.push_back(fes_pqf);
         }
         if (params.export_von_Mises_stress) {
-          auto &vmes_pqf =
+          auto& vmes_pqf =
               vmes_pqfs.emplace_back(m.getPartialQuadratureSpace(), 1);
           bool success =
               mfem_mgis::computeVonMisesEquivalentStress(ctx, vmes_pqf, m, ets);
@@ -259,8 +273,8 @@ static void addOptionalPostProcessings(
       }
 
       // Used by computeL2Projection
-      auto &lsf = mfem_mgis::LinearSolverFactory<true>::getFactory();
-      auto &fespace =
+      auto& lsf = mfem_mgis::LinearSolverFactory<true>::getFactory();
+      auto& fespace =
           p.getFiniteElementDiscretization().getFiniteElementSpace<true>();
       auto linear_solver = lsf.generate(
           ctx, "HyprePCG", fespace,
@@ -289,7 +303,47 @@ static void addOptionalPostProcessings(
   }
 }
 
-int main(int argc, char **argv) {
+void partition_mesh(const std::string& mesh_file,
+                    const std::string& output_prefix,
+                    const int nparts) {
+  std::cout << "[Mesh] Reading " << mesh_file << std::endl;
+
+  mfem::Mesh mesh(mesh_file.c_str(), 1, 1);
+
+  std::cout << "[Mesh] Number of elements: " << mesh.GetNE() << std::endl;
+
+  std::cout << "[Mesh] Partitioning into " << nparts << " parts" << std::endl;
+
+  const int partitioning_method = 1;
+
+  mfem::MeshPartitioner partitioner(mesh, nparts, nullptr, partitioning_method);
+
+  mfem::MeshPart mesh_part;
+
+  for (int i = 0; i < nparts; ++i) {
+    partitioner.ExtractPart(i, mesh_part);
+
+    const auto filename = mfem::MakeParFilename(output_prefix, i);
+
+    std::ofstream output(filename);
+
+    MFEM_VERIFY(output.good(), "Cannot open " << filename);
+
+    output.precision(17);
+    mesh_part.Print(output);
+
+    output.close();
+
+    MFEM_VERIFY(!output.fail(), "Cannot write " << filename);
+
+    std::cout << "[Mesh] Written partition " << i + 1 << "/" << nparts << ": "
+              << filename << std::endl;
+  }
+
+  std::cout << "[Mesh] Partitioning completed" << std::endl;
+}
+
+int main(int argc, char** argv) {
   using namespace mfem_mgis::Profiler::Utils;  // Use Message
                                                // options treatment
   mfem_mgis::initialize(argc, argv);
@@ -301,17 +355,63 @@ int main(int argc, char **argv) {
   TestParameters p;
   mfem::OptionsParser args(argc, argv);
   parseCommandLineOptions(args, p);
+  int nprocs = 1;
+  MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+
+  MFEM_VERIFY(p.parallel_mesh >= 0 && p.parallel_mesh <= 3,
+              "Invalid mesh mode");
+
+  std::string mesh_filename = p.mesh_file;
+
+  // Standalone partitioning
+  if (p.parallel_mesh == 3) {
+    MFEM_VERIFY(p.number_of_partitions > 0,
+                "Specify the number of partitions with -np");
+
+    const int nparts = p.number_of_partitions;
+
+    const std::string prefix =
+        mesh_filename + "." + std::to_string(nparts) + ".mesh.";
+
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      partition_mesh(mesh_filename, prefix, nparts);
+    }
+
+    MPI_Barrier(MPI_COMM_WORLD);
+
+    mfem_mgis::finalize();
+
+    return EXIT_SUCCESS;
+  }
+
+  // Generate and/or load partitioned meshes
+  if (p.parallel_mesh == 1 || p.parallel_mesh == 2) {
+    const std::string prefix =
+        mesh_filename + "." + std::to_string(nprocs) + ".mesh.";
+
+    if (p.parallel_mesh == 2) {
+      if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+        partition_mesh(mesh_filename, prefix, nprocs);
+      }
+
+      MPI_Barrier(MPI_COMM_WORLD);
+    }
+
+    mesh_filename = prefix;
+  }
   // definition of the nonlinear problem
   auto fed =
       mfem_mgis::construct<mfem_mgis::FiniteElementDiscretization>(
-          ctx, mfem_mgis::Parameters{{"MeshFileName", p.mesh_file},
-                                     {"FiniteElementFamily", "H1"},
-                                     {"FiniteElementOrder", p.order},
-                                     {"UnknownsSize", 3},
-                                     {"NumberOfUniformRefinements",
-                                      p.refinement},  // faster for testing
-                                     {"MeshReadMode", "FromScratch"},
-                                     {"Parallel", true}}) |
+          ctx,
+          mfem_mgis::Parameters{
+              {"MeshFileName", mesh_filename},
+              {"FiniteElementFamily", "H1"},
+              {"FiniteElementOrder", p.order},
+              {"UnknownsSize", 3},
+              {"NumberOfUniformRefinements",
+               p.refinement},  // faster for testing
+              {"MeshReadMode", p.parallel_mesh ? "Restart" : "FromScratch"},
+              {"Parallel", true}}) |
       or_die;
   auto problem =
       mfem_mgis::construct<mfem_mgis::PeriodicNonLinearEvolutionProblem>(ctx,
@@ -358,7 +458,7 @@ int main(int argc, char **argv) {
   mm_opera_hpc::MacroscopicElasticMaterialProperties mp;
   setup_material_properties(mfem_mgis::may_abort, ctx, problem, p, mp);
 
-  mfem::ParaViewDataCollection *paraview_exporter = nullptr;
+  mfem::ParaViewDataCollection* paraview_exporter = nullptr;
   if (post_processing) {
     mfem_mgis::Profiler::Utils::Message("Define post processings");
     problem.addPostProcessing(ctx, "ParaviewExportResults",
