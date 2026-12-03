@@ -57,6 +57,19 @@ namespace mm_opera_hpc {
     [[nodiscard]] std::optional<mfem_mgis::real> evaluate(
         mfem_mgis::Context &ctx, const mfem_mgis::real t) const noexcept;
     /*!
+     * \brief build a stateless scalar evolution `v(t)` by piecewise-linear
+     * interpolation (clamped outside `[times.front(), times.back()]`)
+     * \param[in, out] ctx: execution context
+     * \param[in] strict_lower_bound: optional strict lower bound `lb`; if set,
+     * every tabulated value must satisfy `value > lb`
+     * \return evolution callback on success, invalid optional otherwise
+     */
+    [[nodiscard]] std::optional<std::function<mfem_mgis::real(mfem_mgis::real)>>
+    buildScalarEvolution(
+        mfem_mgis::Context &ctx,
+        const std::optional<mfem_mgis::real> strict_lower_bound =
+            std::nullopt) const noexcept;
+    /*!
      * \brief build a stateless axial deformation gradient evolution `Fzz(t)`
      * by analytical cumulative integration of the tabulated strain rate
      * \param[in, out] ctx: execution context
@@ -162,6 +175,23 @@ namespace mm_opera_hpc {
   buildTemporalSequencesFromKnots(
       mfem_mgis::Context &ctx,
       const std::vector<mfem_mgis::real> &knot_times) noexcept;
+
+  /*!
+   * \brief build a temporal sequence from the union of multiple loading-history
+   * knot lists (prepending `0` if the earliest knot is `> 0`), sorted and
+   * deduplicated within relative `tolerance`. Runs up to the maximum final
+   * timestamp across all provided knot lists.
+   * \param[in, out] ctx: execution context
+   * \param[in] knot_lists: non-empty list of non-empty, non-negative, strictly
+   * ascending knot timestamp vectors
+   * \param[in] tolerance: relative deduplication tolerance
+   * \return temporal sequence on success, invalid optional otherwise
+   */
+  MM_OPERA_HPC_EXPORT [[nodiscard]] std::optional<std::vector<mfem_mgis::real>>
+  buildTemporalSequencesFromKnotLists(
+      mfem_mgis::Context &ctx,
+      const std::vector<std::vector<mfem_mgis::real>> &knot_lists,
+      const mfem_mgis::real tolerance = mfem_mgis::real{1e-12}) noexcept;
 
 }  // end of namespace mm_opera_hpc
 

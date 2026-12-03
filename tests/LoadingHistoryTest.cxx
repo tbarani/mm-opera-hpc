@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 #include <vector>
 #include <cstdlib>
 #include <sstream>
@@ -27,6 +28,7 @@ struct LoadingHistoryTest final : public tfel::tests::TestCase {
   tfel::tests::TestResult execute() override {
     this->testScalarParsingAndValidation();
     this->testScalarEvaluation();
+    this->testScalarEvolution();
     this->testStrainRateIntegration();
     this->testDiagonalStrainHistory();
     this->testTemporalSequenceHelpers();
@@ -119,6 +121,54 @@ struct LoadingHistoryTest final : public tfel::tests::TestCase {
     mm_opera_hpc::ScalarTimeHistory empty_h;
     this->checkInvalid(ctx, empty_h.evaluate(ctx, 0.0));
   }  // end of testScalarEvaluation
+
+  void testScalarEvolution() {
+    auto ctx = mfem_mgis::Context{};
+    mm_opera_hpc::ScalarTimeHistory h;
+    h.times = {1.0, 3.0, 7.0};
+    h.values = {1200.0, 1600.0, 1400.0};
+    const auto opt_T = h.buildScalarEvolution(ctx, mfem_mgis::real{0});
+    TFEL_TESTS_ASSERT(mfem_mgis::isValid(opt_T));
+    const auto &T = *opt_T;
+
+    // out-of-order evaluations (clamping, knots, midpoints)
+    for (const auto &[t, expected] :
+         std::array<std::pair<double, double>, 6u>{{{10.0, 1400.0},
+                                                    {2.0, 1400.0},
+                                                    {0.0, 1200.0},
+                                                    {5.0, 1500.0},
+                                                    {3.0, 1600.0},
+                                                    {1.0, 1200.0}}}) {
+      TFEL_TESTS_CHECK(approx(T(t), expected));
+    }
+
+    // unbounded history allows negative values
+    mm_opera_hpc::ScalarTimeHistory unbounded;
+    unbounded.times = {0.0, 2.0};
+    unbounded.values = {-10.0, 10.0};
+    const auto opt_u = unbounded.buildScalarEvolution(ctx);
+    TFEL_TESTS_ASSERT(mfem_mgis::isValid(opt_u));
+    TFEL_TESTS_CHECK(approx((*opt_u)(1.0), 0.0));
+    TFEL_TESTS_CHECK(approx((*opt_u)(0.0), -10.0));
+
+    // invalid cases: value == lb, value < lb, empty history, NaN lower bound
+    mm_opera_hpc::ScalarTimeHistory zero_temp;
+    zero_temp.times = {0.0, 1.0};
+    zero_temp.values = {300.0, 0.0};
+    this->checkInvalid(ctx, zero_temp.buildScalarEvolution(ctx, 0.0));
+
+    mm_opera_hpc::ScalarTimeHistory neg_temp;
+    neg_temp.times = {0.0, 1.0};
+    neg_temp.values = {-5.0, 300.0};
+    this->checkInvalid(ctx, neg_temp.buildScalarEvolution(ctx, 0.0));
+
+    mm_opera_hpc::ScalarTimeHistory empty_h;
+    this->checkInvalid(ctx, empty_h.buildScalarEvolution(ctx, 0.0));
+
+    this->checkInvalid(
+        ctx, h.buildScalarEvolution(ctx,
+                                    std::numeric_limits<double>::quiet_NaN()));
+  }  // end of testScalarEvolution
 
   void testStrainRateIntegration() {
     auto ctx = mfem_mgis::Context{};
@@ -285,6 +335,44 @@ struct LoadingHistoryTest final : public tfel::tests::TestCase {
         ctx, mm_opera_hpc::buildTemporalSequencesFromKnots(ctx, {-0.1, 1.0}));
     this->checkInvalid(
         ctx, mm_opera_hpc::buildTemporalSequencesFromKnots(ctx, {0.0}));
+
+    // union of multiple knot lists up to max(t_end)
+    {
+      const auto opt_union = mm_opera_hpc::buildTemporalSequencesFromKnotLists(
+          ctx, {{0.0, 1.0, 2.0}, {0.5, 1.0 + 1e-14, 3.5}});
+      TFEL_TESTS_ASSERT(mfem_mgis::isValid(opt_union));
+      const auto &u = *opt_union;
+      const std::vector<double> u_expected = {0.0, 0.5, 1.0, 2.0, 3.5};
+      TFEL_TESTS_ASSERT(u.size() == u_expected.size());
+      for (std::size_t i = 0; i != u_expected.size(); ++i) {
+        TFEL_TESTS_CHECK(approx(u[i], u_expected[i]));
+      }
+    }
+
+    // prepends 0.0 when earliest knot > 0
+    {
+      const auto opt_union = mm_opera_hpc::buildTemporalSequencesFromKnotLists(
+          ctx, {{0.5, 2.0}, {1.0, 1.5}});
+      TFEL_TESTS_ASSERT(mfem_mgis::isValid(opt_union));
+      const auto &u = *opt_union;
+      const std::vector<double> u_expected = {0.0, 0.5, 1.0, 1.5, 2.0};
+      TFEL_TESTS_ASSERT(u.size() == u_expected.size());
+      for (std::size_t i = 0; i != u_expected.size(); ++i) {
+        TFEL_TESTS_CHECK(approx(u[i], u_expected[i]));
+      }
+    }
+
+    // invalid knot-lists cases
+    this->checkInvalid(
+        ctx, mm_opera_hpc::buildTemporalSequencesFromKnotLists(ctx, {}));
+    this->checkInvalid(
+        ctx, mm_opera_hpc::buildTemporalSequencesFromKnotLists(ctx, {{}}));
+    this->checkInvalid(ctx, mm_opera_hpc::buildTemporalSequencesFromKnotLists(
+                                ctx, {{-0.1, 1.0}}));
+    this->checkInvalid(ctx, mm_opera_hpc::buildTemporalSequencesFromKnotLists(
+                                ctx, {{0.0, 1.0, 1.0}}));
+    this->checkInvalid(
+        ctx, mm_opera_hpc::buildTemporalSequencesFromKnotLists(ctx, {{0.0}}));
   }  // end of testTemporalSequenceHelpers
 };  // end of struct LoadingHistoryTest
 

@@ -180,6 +180,41 @@ namespace mm_opera_hpc {
   }  // end of ScalarTimeHistory::evaluate
 
   std::optional<std::function<mfem_mgis::real(mfem_mgis::real)>>
+  ScalarTimeHistory::buildScalarEvolution(
+      mfem_mgis::Context &ctx,
+      const std::optional<mfem_mgis::real> strict_lower_bound) const noexcept {
+    if (!validateScalarHistory(ctx, *this,
+                               "ScalarTimeHistory::buildScalarEvolution")) {
+      return {};
+    }
+    if (strict_lower_bound.has_value()) {
+      if (!std::isfinite(*strict_lower_bound)) {
+        return ctx.registerErrorMessage(
+            "ScalarTimeHistory::buildScalarEvolution: "
+            "strict_lower_bound must be finite");
+      }
+      for (std::size_t k = 0; k != this->values.size(); ++k) {
+        if (!(this->values[k] > *strict_lower_bound)) {
+          return ctx.registerErrorMessage(
+              "ScalarTimeHistory::buildScalarEvolution: value " +
+              std::to_string(this->values[k]) +
+              " must be strictly greater than " +
+              std::to_string(*strict_lower_bound) +
+              " at t = " + std::to_string(this->times[k]));
+        }
+      }
+    }
+
+    auto history_copy = *this;
+    return std::function<mfem_mgis::real(mfem_mgis::real)>(
+        [history_copy = std::move(history_copy)](
+            const mfem_mgis::real t) -> mfem_mgis::real {
+          return tfel::math::computeLinearInterpolation<false>(
+              history_copy.times, history_copy.values, t);
+        });
+  }  // end of ScalarTimeHistory::buildScalarEvolution
+
+  std::optional<std::function<mfem_mgis::real(mfem_mgis::real)>>
   ScalarTimeHistory::buildAxialDeformationGradientFromStrainRate(
       mfem_mgis::Context &ctx,
       const StrainRateInterpolation interp,
@@ -417,5 +452,78 @@ namespace mm_opera_hpc {
     }
     return times;
   }  // end of buildTemporalSequencesFromKnots
+
+  std::optional<std::vector<mfem_mgis::real>>
+  buildTemporalSequencesFromKnotLists(
+      mfem_mgis::Context &ctx,
+      const std::vector<std::vector<mfem_mgis::real>> &knot_lists,
+      const mfem_mgis::real tolerance) noexcept {
+    if (knot_lists.empty()) {
+      return ctx.registerErrorMessage(
+          "buildTemporalSequencesFromKnotLists: knot_lists cannot be empty");
+    }
+    if (!std::isfinite(tolerance) || (tolerance < mfem_mgis::real{0})) {
+      return ctx.registerErrorMessage(
+          "buildTemporalSequencesFromKnotLists: tolerance must be "
+          "non-negative");
+    }
+
+    auto combined = std::vector<mfem_mgis::real>{};
+    auto t_end = mfem_mgis::real{0};
+    auto has_t_end = false;
+
+    for (const auto &knots : knot_lists) {
+      if (knots.empty()) {
+        return ctx.registerErrorMessage(
+            "buildTemporalSequencesFromKnotLists: knot list cannot be empty");
+      }
+      if (!std::isfinite(knots.front()) ||
+          (knots.front() < mfem_mgis::real{0})) {
+        return ctx.registerErrorMessage(
+            "buildTemporalSequencesFromKnotLists: first knot time must be "
+            ">= 0");
+      }
+      for (std::size_t i = 1; i != knots.size(); ++i) {
+        if (!std::isfinite(knots[i]) || (knots[i] <= knots[i - 1])) {
+          return ctx.registerErrorMessage(
+              "buildTemporalSequencesFromKnotLists: knot times must be "
+              "strictly increasing");
+        }
+      }
+      combined.insert(combined.end(), knots.begin(), knots.end());
+      if (!has_t_end || (knots.back() > t_end)) {
+        t_end = knots.back();
+        has_t_end = true;
+      }
+    }
+
+    std::sort(combined.begin(), combined.end());
+    if (combined.front() > mfem_mgis::real{0}) {
+      combined.insert(combined.begin(), mfem_mgis::real{0});
+    }
+
+    auto deduplicated = std::vector<mfem_mgis::real>{};
+    deduplicated.reserve(combined.size());
+    for (const auto t : combined) {
+      if (deduplicated.empty()) {
+        deduplicated.push_back(t);
+        continue;
+      }
+      const auto scale =
+          std::max(mfem_mgis::real{1}, std::abs(deduplicated.back()));
+      if ((t - deduplicated.back()) > tolerance * scale) {
+        deduplicated.push_back(t);
+      } else if (t == t_end) {
+        // always keep the exact maximum end time across all knot lists
+        deduplicated.back() = t_end;
+      }
+    }
+    if (deduplicated.size() < 2u) {
+      return ctx.registerErrorMessage(
+          "buildTemporalSequencesFromKnotLists: resulting sequence must "
+          "contain at least 2 timestamps");
+    }
+    return deduplicated;
+  }  // end of buildTemporalSequencesFromKnotLists
 
 }  // end of namespace mm_opera_hpc

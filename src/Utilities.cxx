@@ -6,8 +6,12 @@
  */
 
 #include <cassert>
+#include <utility>
 #include <sys/resource.h>
 #include "MFEMMGIS/Profiler.hxx"
+#include "MFEMMGIS/AbstractBehaviourIntegrator.hxx"
+#include "MFEMMGIS/AbstractNonLinearEvolutionProblem.hxx"
+#include "MFEMMGIS/QPEvaluator/QPEvaluators.hxx"
 #include "MFEMMGIS/NonLinearEvolutionProblemImplementation.hxx"
 #include "MFEMMGIS/PeriodicNonLinearEvolutionProblem.hxx"
 #include "MM_OPERA_HPC/Utilities.hxx"
@@ -96,5 +100,54 @@ namespace mm_opera_hpc {
     const auto det = F[0] * F[1] * F[2];
     return {pk1[0] * F[0] / det, pk1[1] * F[1] / det, pk1[2] * F[2] / det};
   }  // end of computeMacroscopicCauchyStress
+
+  bool setUniformExternalStateVariableEvolution(
+      mfem_mgis::Context &ctx,
+      mfem_mgis::AbstractNonLinearEvolutionProblem &problem,
+      std::string_view name,
+      std::function<mfem_mgis::real(mfem_mgis::real)> evolution) noexcept {
+    if (!evolution) {
+      return ctx.registerErrorMessage(
+          "setUniformExternalStateVariableEvolution: empty evolution function");
+    }
+    const auto mat_ids = problem.getAssignedMaterialsIdentifiers();
+    if (mat_ids.empty()) {
+      return ctx.registerErrorMessage(
+          "setUniformExternalStateVariableEvolution: no assigned materials in "
+          "problem");
+    }
+    for (const auto mat_id : mat_ids) {
+      const auto onbi = problem.getNumberOfBehaviourIntegrators(ctx, mat_id);
+      if (mfem_mgis::isInvalid(onbi)) {
+        return false;
+      }
+      for (mfem_mgis::size_type b = 0; b != *onbi; ++b) {
+        auto obi = problem.getBehaviourIntegrator(ctx, mat_id, b);
+        if (mfem_mgis::isInvalid(obi)) {
+          return false;
+        }
+        const auto &qspace = obi->getPartialQuadratureSpace();
+        auto eval_bts = mfem_mgis::make_shared<mfem_mgis::UniformScalarQPEvaluator>(
+            ctx, qspace, evolution, mfem_mgis::bts);
+        if (mfem_mgis::isInvalid(eval_bts)) {
+          return false;
+        }
+        auto eval_ets = mfem_mgis::make_shared<mfem_mgis::UniformScalarQPEvaluator>(
+            ctx, qspace, evolution, mfem_mgis::ets);
+        if (mfem_mgis::isInvalid(eval_ets)) {
+          return false;
+        }
+        if (!obi->setExternalStateVariable(ctx, name, std::move(eval_bts),
+                                           mfem_mgis::bts)) {
+          return false;
+        }
+        if (!obi->setExternalStateVariable(ctx, name, std::move(eval_ets),
+                                           mfem_mgis::ets)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }  // end of setUniformExternalStateVariableEvolution
 
 }  // end of namespace mm_opera_hpc

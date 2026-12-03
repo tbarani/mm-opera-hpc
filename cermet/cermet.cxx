@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
@@ -83,6 +84,8 @@ struct TestParameters {
   const char* strain_rate_interpolation = "linear";
   const char* strain_measure = "engineering";
   const char* macroscopic_strain_file = "";
+  double temperature = 1600.;
+  const char* temperature_file = "";
   bool use_loading_file_times = false;
   bool use_anderson_acceleration = true;
   int anderson_acceleration_order = 2;
@@ -127,6 +130,11 @@ static void parseCommandLineOptions(mfem::OptionsParser& args,
   args.AddOption(&p.macroscopic_strain_file, "", "--macroscopic-strain-file",
                  "file containing time-varying diagonal macroscopic strain "
                  "(t exx eyy ezz)");
+  args.AddOption(&p.temperature, "", "--temperature",
+                 "constant temperature in Kelvin when --temperature-file is "
+                 "not set");
+  args.AddOption(&p.temperature_file, "", "--temperature-file",
+                 "file containing time-varying temperature in Kelvin (t T)");
   args.AddOption(&p.use_loading_file_times, "",
                  "--enable-loading-file-times", "",
                  "--disable-loading-file-times",
@@ -184,6 +192,16 @@ static void parseCommandLineOptions(mfem::OptionsParser& args,
       (p.strain_rate_file != nullptr) && (p.strain_rate_file[0] != '\0');
   const bool has_strain_file = (p.macroscopic_strain_file != nullptr) &&
                                (p.macroscopic_strain_file[0] != '\0');
+  const bool has_temperature_file =
+      (p.temperature_file != nullptr) && (p.temperature_file[0] != '\0');
+  if (!has_temperature_file &&
+      (!std::isfinite(p.temperature) || (p.temperature <= 0))) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --temperature must be finite and strictly positive"
+                << std::endl;
+    }
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
   if (has_strain_rate_file && has_strain_file) {
     if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
       std::cout << "ERROR: --strain-rate-file and "
@@ -213,10 +231,11 @@ static void parseCommandLineOptions(mfem::OptionsParser& args,
     mfem_mgis::abort(EXIT_FAILURE);
   }
   if (p.use_loading_file_times && (!has_strain_rate_file) &&
-      (!has_strain_file)) {
+      (!has_strain_file) && (!has_temperature_file)) {
     if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
       std::cout << "ERROR: --enable-loading-file-times requires "
-                   "--strain-rate-file or --macroscopic-strain-file"
+                   "--strain-rate-file, --macroscopic-strain-file, or "
+                   "--temperature-file"
                 << std::endl;
     }
     mfem_mgis::abort(EXIT_FAILURE);
@@ -237,7 +256,9 @@ static void setup_material_properties(
     mfem_mgis::Context& ctx,
     mfem_mgis::PeriodicNonLinearEvolutionProblem& problem,
     TestParameters& p,
-    mm_opera_hpc::MacroscopicElasticMaterialProperties& mp) {
+    mm_opera_hpc::MacroscopicElasticMaterialProperties& mp,
+    const std::function<mfem_mgis::real(mfem_mgis::real)>&
+        temperature_evolution) {
   auto or_die = ctx.getFatalFailureHandler();
   // cubic symmetry elasticity
   const double young1 = 222.e9;
@@ -253,9 +274,9 @@ static void setup_material_properties(
   mp.update(young1, poisson12, shear12);  // used by the fixed-point algorithm
 
   // ceramic
-  auto set_temperature = [&ctx, &or_die](auto& m) {
-    setExternalStateVariable(ctx, m.s0, "Temperature", 1600) | or_die;
-    setExternalStateVariable(ctx, m.s1, "Temperature", 1600) | or_die;
+  auto set_temperature = [&ctx, &or_die, &p](auto& m) {
+    setExternalStateVariable(ctx, m.s0, "Temperature", p.temperature) | or_die;
+    setExternalStateVariable(ctx, m.s1, "Temperature", p.temperature) | or_die;
   };
 
   auto set_properties_mono =
@@ -300,7 +321,9 @@ static void setup_material_properties(
                                    p.behaviourMetal) |
         or_die;
     auto& metal = problem.getMaterial(ctx, 1, 0) | or_die;
-    set_temperature(metal);
+    if (!temperature_evolution) {
+      set_temperature(metal);
+    }
   }
 
   for (int grainID = 2; grainID <= nMat; grainID++) {
@@ -310,7 +333,9 @@ static void setup_material_properties(
     auto& grain = problem.getMaterial(ctx, grainID, 0) | or_die;
     set_properties_mono(grain, young1, young2, young3, poisson12, poisson23,
                         poisson13, shear12, shear23, shear13);
-    set_temperature(grain);
+    if (!temperature_evolution) {
+      set_temperature(grain);
+    }
 
     std::array<mfem_mgis::MaterialAxis3D, 2u> r;
     if (grain.b.symmetry == mgis::behaviour::Behaviour::ORTHOTROPIC) {
@@ -318,6 +343,12 @@ static void setup_material_properties(
       r[1] = vectors.at(2 * (grainID - 2) + 1);
       grain.setRotationMatrix(mfem_mgis::RotationMatrix3D{r});
     }
+  }
+
+  if (temperature_evolution) {
+    mm_opera_hpc::setUniformExternalStateVariableEvolution(
+        ctx, problem, "Temperature", temperature_evolution) |
+        or_die;
   }
 }
 
@@ -554,8 +585,21 @@ int main(int argc, char** argv) {
   // problem.setLinearSolver("MUMPSSolver", {});
 
   //
+  const bool has_temperature_file =
+      (p.temperature_file != nullptr) && (p.temperature_file[0] != '\0');
+  std::optional<mm_opera_hpc::ScalarTimeHistory> temperature_history;
+  std::function<mfem_mgis::real(mfem_mgis::real)> temperature_evolution;
+  if (has_temperature_file) {
+    temperature_history =
+        mm_opera_hpc::ScalarTimeHistory::read(ctx, p.temperature_file) | or_die;
+    temperature_evolution =
+        temperature_history->buildScalarEvolution(ctx, mfem_mgis::real{0}) |
+        or_die;
+  }
+
   mm_opera_hpc::MacroscopicElasticMaterialProperties mp;
-  setup_material_properties(mfem_mgis::may_abort, ctx, problem, p, mp);
+  setup_material_properties(mfem_mgis::may_abort, ctx, problem, p, mp,
+                            temperature_evolution);
 
   mfem::ParaViewDataCollection* paraview_exporter = nullptr;
   if (post_processing) {
@@ -603,6 +647,34 @@ int main(int argc, char** argv) {
                            ? mm_opera_hpc::StrainMeasure::LOGARITHMIC
                            : mm_opera_hpc::StrainMeasure::ENGINEERING;
 
+  const auto build_temporal_sequences =
+      [&](const std::vector<mfem_mgis::real>* mech_knots) {
+        if (p.use_loading_file_times) {
+          auto knot_lists = std::vector<std::vector<mfem_mgis::real>>{};
+          if (mech_knots != nullptr) {
+            knot_lists.push_back(*mech_knots);
+          }
+          if (temperature_history.has_value()) {
+            knot_lists.push_back(temperature_history->times);
+          }
+          return mm_opera_hpc::buildTemporalSequencesFromKnotLists(ctx,
+                                                                   knot_lists) |
+                 or_die;
+        }
+        auto times = build_uniform_times();
+        if (mech_knots != nullptr) {
+          times =
+              mm_opera_hpc::mergeTemporalSequences(ctx, times, *mech_knots) |
+              or_die;
+        }
+        if (temperature_history.has_value()) {
+          times = mm_opera_hpc::mergeTemporalSequences(
+                      ctx, times, temperature_history->times) |
+                  or_die;
+        }
+        return times;
+      };
+
   bool success = false;
   if (has_strain_file) {
     const auto strain_history =
@@ -613,12 +685,7 @@ int main(int argc, char** argv) {
         strain_history.buildDiagonalDeformationGradientEvolution(ctx, measure) |
         or_die;
     const auto temporal_sequences =
-        (p.use_loading_file_times
-             ? mm_opera_hpc::buildTemporalSequencesFromKnots(
-                   ctx, strain_history.times)
-             : mm_opera_hpc::mergeTemporalSequences(ctx, build_uniform_times(),
-                                                    strain_history.times)) |
-        or_die;
+        build_temporal_sequences(&strain_history.times);
     const auto np = mm_opera_hpc::ImposedMacroscopicStrainPeriodicSimulation::
         NumericalParameters{};
     mm_opera_hpc::ImposedMacroscopicStrainPeriodicSimulation s(problem, F, np);
@@ -637,18 +704,12 @@ int main(int argc, char** argv) {
       Fzz = rate_history.buildAxialDeformationGradientFromStrainRate(
                 ctx, interp, measure) |
             or_die;
-      temporal_sequences =
-          (p.use_loading_file_times
-               ? mm_opera_hpc::buildTemporalSequencesFromKnots(
-                     ctx, rate_history.times)
-               : mm_opera_hpc::mergeTemporalSequences(
-                     ctx, build_uniform_times(), rate_history.times)) |
-          or_die;
+      temporal_sequences = build_temporal_sequences(&rate_history.times);
     } else {
       Fzz = [&p](const mfem_mgis::real ets) {
         return 1 + p.strain_rate * ets;
       };
-      temporal_sequences = build_uniform_times();
+      temporal_sequences = build_temporal_sequences(nullptr);
     }
     const auto np = mm_opera_hpc::UniaxialMacroscopicStressPeriodicSimulation::
         NumericalParameters{
