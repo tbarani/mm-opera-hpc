@@ -80,6 +80,17 @@ namespace mm_opera_hpc {
     });
 
     const auto &np = this->numerical_parameters;
+    if (!std::isfinite(np.microscopic_equilibrium_relative_tolerance) ||
+        (np.microscopic_equilibrium_relative_tolerance < mfem_mgis::real{0}) ||
+        !std::isfinite(np.microscopic_equilibrium_absolute_tolerance) ||
+        (np.microscopic_equilibrium_absolute_tolerance < mfem_mgis::real{0})) {
+      Message(
+          "error: microscopic equilibrium tolerances must be finite and "
+          "non-negative.");
+      return ctx.registerErrorMessage(
+          "ImposedMacroscopicStrainPeriodicSimulation::run: "
+          "microscopic equilibrium tolerances must be finite and non-negative");
+    }
     if (!this->problem.setSolverParameters(
             ctx,
             {{"VerbosityLevel", np.microscopic_equilibrium_verbosity_level},

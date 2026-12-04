@@ -5,6 +5,7 @@
  * \date   16/09/2025
  */
 
+#include <algorithm>
 #include <cmath>
 #include "MFEMMGIS/Profiler.hxx"
 #include "MFEMMGIS/NonLinearEvolutionProblemImplementation.hxx"
@@ -112,8 +113,9 @@ namespace mm_opera_hpc {
         }
       } else {
         if (np.switch_microscopic_equilibrium_convergence_criterion) {
-          const auto atol =
-              initial_residual * np.microscopic_equilibrium_relative_tolerance;
+          const auto atol = std::max(
+              initial_residual * np.microscopic_equilibrium_relative_tolerance,
+              np.microscopic_equilibrium_absolute_tolerance);
           if (!problem.setSolverParameters(
                   ctx,
                   {{"VerbosityLevel",

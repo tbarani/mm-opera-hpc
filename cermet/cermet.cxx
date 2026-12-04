@@ -90,6 +90,8 @@ struct TestParameters {
   bool use_anderson_acceleration = true;
   int anderson_acceleration_order = 2;
   double anderson_acceleration_damping = 1.;
+  double newton_relative_tolerance = 1e-4;
+  double newton_absolute_tolerance = -1.;
 };
 
 static void parseCommandLineOptions(mfem::OptionsParser& args,
@@ -162,6 +164,13 @@ static void parseCommandLineOptions(mfem::OptionsParser& args,
                  "history depth (order) of Anderson acceleration");
   args.AddOption(&p.anderson_acceleration_damping, "", "--anderson-damping",
                  "damping parameter in (0, 1] for Anderson acceleration");
+  args.AddOption(&p.newton_relative_tolerance, "", "--newton-rtol",
+                 "relative residual tolerance for the microscopic Newton "
+                 "solver");
+  args.AddOption(&p.newton_absolute_tolerance, "", "--newton-atol",
+                 "absolute residual tolerance for the microscopic Newton "
+                 "solver (< 0: auto-scaled from elastic modulus and mesh "
+                 "size)");
   args.Parse();
   if (!args.Good()) {
     if (mfem_mgis::isMPIMainProcessForDefaultCommunicator())
@@ -185,6 +194,28 @@ static void parseCommandLineOptions(mfem::OptionsParser& args,
       (p.anderson_acceleration_damping > 1)) {
     if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
       std::cout << "ERROR: --anderson-damping must be in (0, 1]" << std::endl;
+    }
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  if (!std::isfinite(p.newton_relative_tolerance) ||
+      (p.newton_relative_tolerance < 0)) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --newton-rtol must be finite and non-negative"
+                << std::endl;
+    }
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  if (!std::isfinite(p.newton_absolute_tolerance)) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --newton-atol must be finite" << std::endl;
+    }
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  if ((p.newton_relative_tolerance == 0) &&
+      (p.newton_absolute_tolerance == 0)) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --newton-rtol and --newton-atol cannot both be zero"
+                << std::endl;
     }
     mfem_mgis::abort(EXIT_FAILURE);
   }
@@ -414,7 +445,8 @@ static void addOptionalPostProcessings(
       auto linear_solver = lsf.generate(
           ctx, "HyprePCG", fespace,
           mfem_mgis::Parameters{
-              {"Preconditioner", mfem_mgis::Parameters{{"Name", "HypreILU"}}}});
+              {"Preconditioner",
+               mfem_mgis::Parameters{{"Name", "HypreDiagScale"}}}});
 
       // project solutions
       std::optional<mfem_mgis::L2ProjectionResult<true>> fes_projection;
@@ -601,6 +633,24 @@ int main(int argc, char** argv) {
   setup_material_properties(mfem_mgis::may_abort, ctx, problem, p, mp,
                             temperature_evolution);
 
+  double local_volume = 0.;
+  {
+    auto& fespace = problem.getImplementation<true>().getFiniteElementSpace();
+    auto* mesh = fespace.GetMesh();
+    for (int e = 0; e < mesh->GetNE(); ++e) {
+      local_volume += mesh->GetElementVolume(e);
+    }
+  }
+  double total_volume = 0.;
+  MPI_Allreduce(&local_volume, &total_volume, 1, MPI_DOUBLE, MPI_SUM,
+                MPI_COMM_WORLD);
+  const double char_force = mp.Eeff * std::pow(total_volume, 2.0 / 3.0);
+  const double effective_newton_atol = (p.newton_absolute_tolerance >= 0.)
+                                           ? p.newton_absolute_tolerance
+                                           : (1e-11 * char_force);
+  Message("Microscopic Newton tolerances: rtol =", p.newton_relative_tolerance,
+          ", atol =", effective_newton_atol);
+
   mfem::ParaViewDataCollection* paraview_exporter = nullptr;
   if (post_processing) {
     mfem_mgis::Profiler::Utils::Message("Define post processings");
@@ -687,7 +737,11 @@ int main(int argc, char** argv) {
     const auto temporal_sequences =
         build_temporal_sequences(&strain_history.times);
     const auto np = mm_opera_hpc::ImposedMacroscopicStrainPeriodicSimulation::
-        NumericalParameters{};
+        NumericalParameters{
+            .microscopic_equilibrium_relative_tolerance =
+                p.newton_relative_tolerance,
+            .microscopic_equilibrium_absolute_tolerance =
+                effective_newton_atol};
     mm_opera_hpc::ImposedMacroscopicStrainPeriodicSimulation s(problem, F, np);
     success = s.run(ctx, out, temporal_sequences);
   } else {
@@ -713,6 +767,10 @@ int main(int argc, char** argv) {
     }
     const auto np = mm_opera_hpc::UniaxialMacroscopicStressPeriodicSimulation::
         NumericalParameters{
+            .microscopic_equilibrium_relative_tolerance =
+                p.newton_relative_tolerance,
+            .microscopic_equilibrium_absolute_tolerance =
+                effective_newton_atol,
             .macroscopic_elastic_material_properties = mp,
             .use_anderson_acceleration = p.use_anderson_acceleration,
             .anderson_acceleration_order =
