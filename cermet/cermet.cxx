@@ -76,9 +76,21 @@ struct TestParameters {
   //! \brief boolean stating if first eigen stress of the Cauchy stress is
   //! exported to VTK
   bool export_first_eigen_stress = false;
+  //! \brief boolean stating if the equivalent viscoplastic strain of the
+  //! metallic interface (material ID 1) is exported to VTK
+  bool export_equivalent_viscoplastic_strain = false;
+  //! \brief number of time steps between two exports of the optional
+  //! Paraview fields (equivalent viscoplastic strain, von Mises stress and
+  //! first eigen stress)
+  int export_frequency = 1;
   int verbosity_level = 0;  // default value : lower level
   int nsteps = 500;
   double duration = 200.;
+  //! \brief optional end time of the simulation; when set to a strictly
+  //! positive value, the temporal sequence is truncated to end at this time,
+  //! which makes it possible to stop the simulation before the end of a
+  //! loading history read from a file (negative values disable this option)
+  double end_time = -1.;
   double strain_rate = 5e-4;
   const char* strain_rate_file = "";
   const char* strain_rate_interpolation = "linear";
@@ -115,10 +127,25 @@ static void parseCommandLineOptions(mfem::OptionsParser& args,
                  "--enable-export-first_eigen_stress", "",
                  "--disable-export-first_eigen_stress",
                  "export first eigen stress", false);
+  args.AddOption(&p.export_equivalent_viscoplastic_strain, "",
+                 "--enable-export-equivalent-viscoplastic-strain", "",
+                 "--disable-export-equivalent-viscoplastic-strain",
+                 "export the equivalent viscoplastic strain of the metallic "
+                 "interface (material ID 1)",
+                 false);
+  args.AddOption(&p.export_frequency, "", "--export-frequency",
+                 "number of time steps between two exports of the optional "
+                 "Paraview fields (equivalent viscoplastic strain, von Mises "
+                 "stress and first eigen stress)");
   args.AddOption(&p.verbosity_level, "-v", "--verbosity-level",
                  "choose the verbosity level");
   args.AddOption(&p.duration, "-d", "--duration", "choose the duration");
   args.AddOption(&p.nsteps, "-n", "--nstep", "choose the number of steps");
+  args.AddOption(&p.end_time, "", "--end-time",
+                 "end time of the simulation: the temporal sequence is "
+                 "truncated to end at this time, which makes it possible to "
+                 "stop the simulation before the end of a loading history "
+                 "read from a file (negative values disable this option)");
   args.AddOption(&p.strain_rate, "", "--strain-rate",
                  "constant axial strain rate when no loading file is set");
   args.AddOption(&p.strain_rate_file, "", "--strain-rate-file",
@@ -182,6 +209,13 @@ static void parseCommandLineOptions(mfem::OptionsParser& args,
     if (mfem_mgis::isMPIMainProcessForDefaultCommunicator())
       std::cout << "ERROR: Mesh file missing" << std::endl;
     args.PrintUsage(std::cout);
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  if (p.export_frequency < 1) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --export-frequency must be strictly positive"
+                << std::endl;
+    }
     mfem_mgis::abort(EXIT_FAILURE);
   }
   if (p.anderson_acceleration_order < 0) {
@@ -275,6 +309,14 @@ static void parseCommandLineOptions(mfem::OptionsParser& args,
     if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
       std::cout << "ERROR: --duration and --nstep must be strictly positive"
                 << std::endl;
+    }
+    mfem_mgis::abort(EXIT_FAILURE);
+  }
+  if ((p.end_time == 0) || std::isnan(p.end_time) ||
+      ((p.end_time > 0) && (!std::isfinite(p.end_time)))) {
+    if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+      std::cout << "ERROR: --end-time must be a strictly positive finite "
+                << "value (negative values disable the option)" << std::endl;
     }
     mfem_mgis::abort(EXIT_FAILURE);
   }
@@ -388,20 +430,28 @@ static void addOptionalPostProcessings(
     mfem_mgis::Context& ctx,
     mfem_mgis::PeriodicNonLinearEvolutionProblem& p,
     const TestParameters& params,
-    mfem::ParaViewDataCollection*& exporter) {
+    mfem::ParaViewDataCollection*& exporter,
+    mfem::ParaViewDataCollection*& evs_exporter) {
   auto or_die = ctx.getFatalFailureHandler();
   // setup paraview
   exporter = new mfem::ParaViewDataCollection("CermetParaviewOutput");
   exporter->SetDataFormat(mfem::VTKFormat::BINARY);
   exporter->SetMesh(&(p.getFiniteElementDiscretization().getMesh<true>()));
 
-  if (params.export_von_Mises_stress || params.export_first_eigen_stress) {
+  if (params.export_von_Mises_stress || params.export_first_eigen_stress ||
+      params.export_equivalent_viscoplastic_strain) {
     p.getImplementation<true>().addPostProcessing(ctx, [&ctx, &p, &params,
-                                                        &exporter, or_die](
+                                                        &exporter,
+                                                        &evs_exporter, or_die](
                                                            mfem_mgis::real t,
                                                            mfem_mgis::real dt) {
       static int count = 0;
-      exporter->SetCycle(count++);
+      const int cycle = count++;
+      // the optional fields are exported every --export-frequency time steps
+      if ((cycle % params.export_frequency) != 0) {
+        return;
+      }
+      exporter->SetCycle(cycle);
       // the stresses are computed at the end of the time step
       exporter->SetTime(t + dt);
       const int nMat =
@@ -464,8 +514,52 @@ static void addOptionalPostProcessings(
                                 vmes_projection->result.get());
       }
 
+      if (params.export_equivalent_viscoplastic_strain) {
+        // The EquivalentViscoplasticStrain internal state variable is defined
+        // in the metallic interface only (material ID 1). Its L2 projection is
+        // thus carried out on the submesh covered by the interface.
+        auto& metal = p.getMaterial(ctx, 1, 0) | or_die;
+        const auto evs = mfem_mgis::getInternalStateVariable(
+            ctx, metal, "EquivalentViscoplasticStrain", ets);
+        if (!evs) {
+          std::cout << "ERROR: no internal state variable named "
+                    << "'EquivalentViscoplasticStrain' in material 1"
+                    << std::endl;
+        } else {
+          std::vector<mfem_mgis::ImmutablePartialQuadratureFunctionView>
+              evsView{};
+          evsView.push_back(*evs);
+          auto evs_projection = mfem_mgis::computeL2Projection<true>(
+              ctx, linear_solver, evsView);
+          if (!evs_projection) {
+            std::cout << "ERROR: failed to project "
+                      << "'EquivalentViscoplasticStrain' to nodes"
+                      << std::endl;
+          } else {
+            if (evs_exporter == nullptr) {
+              evs_exporter = new mfem::ParaViewDataCollection(
+                  "CermetEquivalentViscoplasticStrainOutput");
+              evs_exporter->SetDataFormat(mfem::VTKFormat::BINARY);
+              if (evs_projection->submesh) {
+                evs_exporter->SetMesh(evs_projection->submesh.get());
+              } else {
+                evs_exporter->SetMesh(
+                    &(p.getFiniteElementDiscretization().getMesh<true>()));
+              }
+            }
+            evs_exporter->SetCycle(cycle);
+            evs_exporter->SetTime(t + dt);
+            evs_exporter->RegisterField("EquivalentViscoplasticStrain",
+                                        evs_projection->result.get());
+            evs_exporter->Save();
+          }
+        }
+      }
+
       // save paraview files
-      exporter->Save();
+      if (params.export_von_Mises_stress || params.export_first_eigen_stress) {
+        exporter->Save();
+      }
     }) | or_die;
   }
 }
@@ -652,6 +746,7 @@ int main(int argc, char** argv) {
           ", atol =", effective_newton_atol);
 
   mfem::ParaViewDataCollection* paraview_exporter = nullptr;
+  mfem::ParaViewDataCollection* evs_exporter = nullptr;
   if (post_processing) {
     mfem_mgis::Profiler::Utils::Message("Define post processings");
     problem.addPostProcessing(ctx, "ParaviewExportResults",
@@ -666,7 +761,7 @@ int main(int argc, char** argv) {
        {{"OutputFileName", "IntegrationPointOutput"}});
      */
     addOptionalPostProcessings(mfem_mgis::may_abort, ctx, problem, p,
-                               paraview_exporter);
+                               paraview_exporter, evs_exporter);
   }
   //
   const auto build_uniform_times = [&p] {
@@ -699,6 +794,30 @@ int main(int argc, char** argv) {
 
   const auto build_temporal_sequences =
       [&](const std::vector<mfem_mgis::real>* mech_knots) {
+        // truncate the temporal sequence so that it ends at --end-time when
+        // this option is set, which makes it possible to stop the simulation
+        // before the end of a loading history read from a file
+        const auto truncate = [&p](std::vector<mfem_mgis::real> times) {
+          if ((p.end_time <= 0) || times.empty()) {
+            return times;
+          }
+          if (p.end_time > times.back()) {
+            if (mfem_mgis::isMPIMainProcessForDefaultCommunicator()) {
+              std::cout << "ERROR: --end-time (" << p.end_time
+                        << ") exceeds the last time of the temporal sequence ("
+                        << times.back() << "); use --duration or extend the "
+                        << "loading history" << std::endl;
+            }
+            mfem_mgis::abort(EXIT_FAILURE);
+          }
+          while (times.back() > p.end_time) {
+            times.pop_back();
+          }
+          if (times.back() < p.end_time) {
+            times.push_back(p.end_time);
+          }
+          return times;
+        };
         if (p.use_loading_file_times) {
           auto knot_lists = std::vector<std::vector<mfem_mgis::real>>{};
           if (mech_knots != nullptr) {
@@ -707,9 +826,9 @@ int main(int argc, char** argv) {
           if (temperature_history.has_value()) {
             knot_lists.push_back(temperature_history->times);
           }
-          return mm_opera_hpc::buildTemporalSequencesFromKnotLists(ctx,
-                                                                   knot_lists) |
-                 or_die;
+          return truncate(mm_opera_hpc::buildTemporalSequencesFromKnotLists(
+                              ctx, knot_lists) |
+                          or_die);
         }
         auto times = build_uniform_times();
         if (mech_knots != nullptr) {
@@ -722,7 +841,7 @@ int main(int argc, char** argv) {
                       ctx, times, temperature_history->times) |
                   or_die;
         }
-        return times;
+        return truncate(times);
       };
 
   bool success = false;
@@ -783,6 +902,9 @@ int main(int argc, char** argv) {
 
   if (paraview_exporter != nullptr) {
     delete paraview_exporter;
+  }
+  if (evs_exporter != nullptr) {
+    delete evs_exporter;
   }
   //
   mm_opera_hpc::printMemoryFootprint("[End]");
